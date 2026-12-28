@@ -1,170 +1,201 @@
 # Real-Time Speech Engine
 
-A reusable, browser-based audio capture and speech detection engine built with
-Next.js, TypeScript, Silero VAD and ONNX Runtime Web. Everything runs locally in
-the browser; audio is never uploaded anywhere.
+A browser-native voice activity detection (VAD) engine that knows when you start and stop speaking — without sending
+a single audio frame to a server. Built on Silero VAD v5 and ONNX Runtime Web, with inference running off the main
+thread in a Web Worker.
 
-Milestone 1 covers voice activity detection only: no speech recognition or
-transcription.
+Milestone 1 covers voice activity detection only: no speech recognition or transcription.
 
-## Requirements
+## Features
 
-- A browser with AudioWorklet, WebAssembly SIMD and `getUserMedia` (current
-  Chrome, Edge, Firefox or Safari).
-- Microphone access requires a secure context: `https` or `localhost`.
-- The first visit downloads about 17 MB of VAD model and runtime assets from the
-  app itself. Nothing is fetched from a CDN.
+- **On-device voice activity detection** with Silero VAD v5 through
+  [`@ricky0123/vad-web`](https://www.npmjs.com/package/@ricky0123/vad-web) and ONNX Runtime Web.
+- **Worker-based inference** using ONNX Runtime's proxy Web Worker; the main thread handles capture and frame
+  orchestration but not WASM inference.
+- **Self-hosted model and runtime assets** under `public/models/vad/` (model, AudioWorklet, ONNX WASM loader and
+  binary, with a generated manifest of versions and sha256). No CDN is used for inference assets.
+- **16 kHz PCM processing** — microphone audio is resampled and framed into 512-sample (32 ms) 16 kHz frames by the
+  VAD package's AudioWorklet; segments are mono `Float32Array`.
+- **Bounded speech segment history** (default 50 segments, in memory) with metadata: id, start time, duration,
+  sample count, sample rate.
+- **In-dashboard playback** of detected segments with play/stop controls.
+- **Programmable engine API** independent of React (`createSpeechEngine`), plus React hooks for the dashboard.
+- **Automated browser testing** with headless Chrome over the DevTools protocol (28 checks) covering permissions,
+  speech callbacks, worker inference, local assets, playback, lifecycle and network origin.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A["1. Capture\nMicrophone via getUserMedia"] --> B["2. Frame\nAudioWorklet resamples to 16 kHz\nand emits 512-sample frames"]
+  B --> C["3. Infer\nORT proxy worker runs Silero VAD v5\nwith self-hosted model + WASM"]
+  C --> D["4. React\nSpeech start/end events update\nthe dashboard; segments stored + playable"]
+  D --> E["5. Verify\nHeadless Chrome checks permissions,\ncallbacks, assets and lifecycle"]
+```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full data flow, state machine and worker/protocol details.
+
+## Technology stack
+
+- Next.js 16.5.1 (App Router, Turbopack), React 19.3.1, TypeScript 5 (strict), Tailwind CSS 4
+- `@ricky0123/vad-web@0.0.31` (patched via pnpm), which depends on `onnxruntime-web@1.31.1`
+- Silero VAD v5 (`silero_vad_v5.onnx`), ONNX Runtime Web (WASM execution provider)
+- Web Audio API (AudioWorklet), Web Workers, MediaDevices (`getUserMedia`)
+- pnpm
 
 ## Getting started
 
+Requirements: Node.js 22+ (24.22 tested), pnpm, a browser with AudioWorklet and WebAssembly SIMD, and a secure
+context (`localhost` or HTTPS) for microphone access. The first load transfers about 17 MB of model/runtime assets
+from the app itself.
+
 ```bash
 pnpm install
-pnpm dev        # http://localhost:3000
+pnpm dev          # http://localhost:3000
 ```
 
-Other commands:
+The install step applies the local patch to `@ricky0123/vad-web` through pnpm's `patchedDependencies`.
+
+### Commands
 
 ```bash
+pnpm dev                # development server
 pnpm build              # production build
 pnpm start              # serve the production build
 pnpm lint               # ESLint
-pnpm exec tsc --noEmit   # type check
-pnpm sync:vad-assets    # regenerate model/runtime assets (see below)
-pnpm verify:browser     # end-to-end check in headless Chrome (see below)
+pnpm exec tsc --noEmit -p tsconfig.json   # strict type check
+pnpm sync:vad-assets    # regenerate model/runtime assets from installed packages
+pnpm verify:browser     # headless Chrome end-to-end checks (server must be running)
 ```
 
 ## Using the dashboard
 
-`Initialize` loads the VAD model. `Start` requests the microphone and begins
-detecting speech. `Stop` releases the microphone. `Dispose` unloads everything
-and returns the engine to its initial state. The page shows the engine,
-microphone and VAD status, the number of speech segments, their metadata
-history, errors, and the most recent speech callback. Each segment in the
-history can be played back (and stopped) with its `Play` button.
+1. **Initialize** loads the self-hosted model and starts the inference worker. It does not request the microphone.
+2. **Start** requests microphone permission and begins detection. Status moves between `Listening` and `Speaking`.
+3. Completed utterances appear under **Segment history** with duration, sample count and sample rate (16000 Hz).
+   **Play** / **Stop** plays a stored segment locally through Web Audio.
+4. **Stop** releases the microphone. **Dispose** unloads the VAD/worker session and clears history; the engine can be
+   initialized again afterwards. **Clear** removes stored segments (stops playback first).
 
-## Architecture
+## Using the engine in code
+
+The engine has no React or Next.js dependency (`src/engine/`):
+
+```ts
+import { createSpeechEngine } from "@/engine/pipeline/speech-engine";
+
+const engine = createSpeechEngine({
+  vad: { positiveSpeechThreshold: 0.4 },
+  maxSegments: 20,
+});
+
+const offEnd = engine.onSpeechEnd((segment) => {
+  // segment.audio: Float32Array, mono, 16 kHz, length % 512 === 0
+  // segment.durationMs, segment.sampleCount, segment.sampleRate, segment.startedAt / endedAt
+});
+const offError = engine.onError((error) => console.warn(error.code, error.message));
+
+await engine.start(); // initializes on demand, requests microphone
+// ...
+await engine.stop();  // releases microphone, keeps model loaded
+offEnd();
+offError();
+await engine.dispose(); // releases model/worker, clears segments
+```
+
+`initialize()`, `start()`, `stop()` and `dispose()` are serialized in call order and safe under rapid Start/Stop.
+Events (`onSpeechStart`, `onSpeechEnd`, `onError`, `onStateChange`) return unsubscribe functions. Full API contract:
+[docs/api/speech-engine.md](docs/api/speech-engine.md).
+
+## Project structure
 
 ```
 src/
-  engine/
-    audio/microphone.ts          getUserMedia, typed permission/device errors, stream release
-    vad/silero-vad.ts            @ricky0123/vad-web integration, asset paths, worker inference
-    vad/runtime/                ONNX Runtime module, generated (see below)
-    pipeline/segment-manager.ts bounded in-memory store of 16 kHz speech segments
-    pipeline/speech-engine.ts   SpeechEngine: coordinates capture, VAD and segments
-    types/audio.ts              SpeechSegment and audio constants
-    types/engine.ts             configuration, snapshot and event types
-  hooks/use-speech-engine.ts    owns an engine per component, mirrors it into React
-  hooks/use-segment-playback.ts plays stored segments through one AudioContext
-  components/                  dashboard UI (controls, status, segment list)
+  app/           page.tsx (dashboard), layout.tsx, globals.css
+  components/    audio-controls.tsx, speech-indicator.tsx, segment-list.tsx
+  hooks/         use-speech-engine.ts, use-segment-playback.ts
+  engine/        framework-independent engine
+    audio/       microphone.ts          capture, error mapping, stream release
+    vad/         silero-vad.ts          vad-web integration, assets, proxy-worker inference
+      runtime/   generated patched ONNX Runtime module
+    pipeline/    speech-engine.ts, segment-manager.ts
+    types/       audio.ts, engine.ts
+public/models/vad/   model, AudioWorklet, ONNX WASM files, manifest.json (generated)
+scripts/            sync-vad-assets.mjs, ort-proxy-worker-patch.mjs, verify-browser.mjs
+patches/            pnpm patch for @ricky0123/vad-web
+docs/               api contracts and architecture decision records (ADRs)
 ```
-
-The engine (`createSpeechEngine`) is independent of React and of the dashboard:
-
-```ts
-const engine = createSpeechEngine({ vad: { positiveSpeechThreshold: 0.4 }, maxSegments: 20 });
-const off = engine.onSpeechEnd((segment) => {
-  // segment.audio: Float32Array, 16 kHz, segment.durationMs, segment.sampleCount ...
-});
-await engine.initialize();
-await engine.start();
-// ...
-await engine.stop();
-off();
-await engine.dispose();
-```
-
-- `initialize()`, `start()`, `stop()` and `dispose()` are safe to call
-  repeatedly and in rapid succession: they are carried out one at a time in call
-  order, and duplicate starts never open a second microphone stream.
-- `onSpeechStart`, `onSpeechEnd`, `onError` and `onStateChange` return their
-  unsubscribe function.
-- Segments keep their PCM audio in memory, so the history is capped
-  (`maxSegments`, default 50). `clearSegments()` frees it.
-- The microphone track, AudioContext, VAD session and worker are released by
-  `stop()` and `dispose()`.
-
-### How inference is executed
-
-`@ricky0123/vad-web` has no inference worker of its own. Its only worker is an
-AudioWorklet that captures microphone audio and resamples it to 16 kHz.
-Inference is moved off the main thread with ONNX Runtime Web's proxy mode
-(`ort.env.wasm.proxy = true`, set through the package's `ortConfig` option),
-which runs every model session call in a dedicated Web Worker.
-
-That worker starts itself from ONNX Runtime's own script URL, which cannot work
-from a bundled Turbopack chunk (the chunk only registers modules; the Turbopack
-runtime executes them). `pnpm sync:vad-assets` therefore generates a patched copy
-of the runtime in `src/engine/vad/runtime/`, aliased in `next.config.ts`, whose
-worker URL is a standalone static asset. See `scripts/ort-proxy-worker-patch.mjs`.
-
-`patches/@ricky0123__vad-web@0.0.31.patch` fixes a second incompatibility with
-proxy mode: the package reuses the same sample-rate tensor for every inference,
-but proxy mode transfers input buffers to the worker, so every frame after the
-first failed with `DataCloneError`.
 
 ## Model and runtime assets
 
-The browser loads everything from `public/models/vad/`:
+Runtime files are copied from the installed packages by `pnpm sync:vad-assets` (never fetched from a CDN):
 
-| File                          | Source                                                  |
-| ----------------------------- | ------------------------------------------------------- |
-| `silero_vad_v5.onnx`          | `@ricky0123/vad-web` (Silero VAD v5 model)               |
-| `vad.worklet.bundle.min.js`    | `@ricky0123/vad-web` (capture + resampling AudioWorklet) |
-| `ort-wasm-simd-threaded.mjs`   | `onnxruntime-web` (WASM loader)                          |
-| `ort-wasm-simd-threaded.wasm`  | `onnxruntime-web` (WASM runtime)                         |
-| `manifest.json`               | generated: version, size and sha256 of each file        |
+| File | Source |
+| --- | --- |
+| `public/models/vad/silero_vad_v5.onnx` | Silero VAD v5 from `@ricky0123/vad-web@0.0.31` |
+| `public/models/vad/vad.worklet.bundle.min.js` | `@ricky0123/vad-web` capture + resampling AudioWorklet |
+| `public/models/vad/ort-wasm-simd-threaded.mjs` / `.wasm` | `onnxruntime-web@1.31.1` WASM runtime |
+| `public/models/vad/manifest.json` | Generated: versions, sizes, sha256 |
+| `src/engine/vad/runtime/ort.wasm.bundle.min.mjs` | Generated patched runtime; emitted by the build as the worker script |
 
-`src/engine/vad/silero-vad.ts` sets `baseAssetPath` and `onnxWASMBasePath` to
-`/models/vad/`, and the engine checks that all four files are served before
-initializing.
+Two package incompatibilities with worker-mode inference are handled locally, and both fail loudly if upstream
+patterns change:
 
-### Updating the assets after a dependency upgrade
+- ONNX Runtime's proxy worker cannot start from a Turbopack chunk, so
+  `scripts/ort-proxy-worker-patch.mjs` generates a runtime copy whose worker URL is a standalone asset
+  (aliased in `next.config.ts`).
+- `@ricky0123/vad-web@0.0.31` reuses one sample-rate tensor across runs, which proxy mode detaches after the first
+  frame; `patches/@ricky0123__vad-web@0.0.31.patch` creates a fresh tensor per inference.
 
-1. Upgrade the package: `pnpm up @ricky0123/vad-web` (or `onnxruntime-web`).
-2. `pnpm install`. If the VAD patch no longer applies, pnpm reports it: update
-   `patches/@ricky0123__vad-web@<version>.patch` (e.g. with
-   `pnpm patch @ricky0123/vad-web@<version>`) so the per-frame sample-rate tensor
-   fix is kept.
-3. `pnpm sync:vad-assets`. It copies the files from the installed packages,
-   rewrites `manifest.json` and regenerates the patched runtime module. It fails
-   with an explanation if a file was renamed or the runtime no longer matches the
-   patterns the patch relies on; in that case update
-   `scripts/sync-vad-assets.mjs` / `scripts/ort-proxy-worker-patch.mjs` first.
-4. `pnpm verify:browser` against a fresh `pnpm build && pnpm start`.
+After upgrading either package: re-check/regenerate the pnpm patch, run `pnpm sync:vad-assets`, then rebuild and run
+`pnpm verify:browser`. Details: [SKILLS.md](SKILLS.md) §3–4 and [DECISIONS.md](DECISIONS.md).
 
-The model variant (`v5`) is set in `scripts/sync-vad-assets.mjs` and
-`src/engine/vad/silero-vad.ts`; both must match.
+## Testing
 
-## Browser verification
+```bash
+pnpm exec tsc --noEmit -p tsconfig.json
+pnpm lint
+pnpm build
+pnpm start -p 3100        # terminal 1
+pnpm verify:browser       # terminal 2 → 28 passed, 0 failed
+```
 
-`pnpm verify:browser` drives headless Chrome over the DevTools protocol
-(`scripts/verify-browser.mjs`, no extra dependencies). It launches Chrome with a
-fake microphone playing a synthesized speech recording and checks, against the
-production build served on port 3100:
+`pnpm verify:browser` drives headless Chrome (no extra npm dependencies) with a fake microphone playing a
+synthesized speech recording. It checks: initialization without mic access, worker inference
+(`ort-wasm-proxy-worker` fetching local WASM), AudioWorklet activity, a single microphone stream released on Stop,
+speech-start/end callbacks, 16 kHz frame-aligned segment metadata, playback duration and stop, rapid Start/Stop,
+dispose/re-initialize, denied-permission handling, and that every network request is same-origin with no console
+errors.
 
-- initialization, and that no microphone is requested before Start;
-- the ONNX Runtime proxy worker is running and fetches the WASM files itself;
-- the VAD AudioWorklet is running;
-- exactly one microphone stream, released on Stop;
-- speech-start/speech-end callbacks and segment metadata (16 kHz, frame-aligned
-  sample counts, duration = samples / 16);
-- segment playback runs for the segment's duration and can be stopped early;
-- rapid Start/Stop sequences, dispose and re-initialize;
-- every network request is same-origin (no CDN), with no console errors;
-- a denied microphone permission is reported and leaves the engine reusable.
+Harness options: `BASE_URL`, `CHROME_PATH`, `TEST_AUDIO`, `CHROME_DEBUG_PORT`. Defaults for audio synthesis
+(`say`/`afconvert`) and Chrome path target macOS; see [TESTING.md](TESTING.md) for Linux/other setup and for the
+list of scenarios not covered by automation. The test browser runs with `--no-sandbox` (test-only, never the app).
 
-The test browser runs with `--no-sandbox` and a fake microphone. Those flags
-affect only the throwaway test browser, never the application.
+## Limitations and current status
 
-## Known limitations
+Verified in this repository: the 28-check headless Chromium suite on the production build, TypeScript, ESLint and the
+production build. Not verified: Firefox/Safari, real microphone hardware (tests use Chrome's fake capture device),
+deployment on a remote host, offline builds, and main-thread performance benchmarks.
 
-- Audio segments are 16 kHz mono. The microphone's native rate is shown in the
-  dashboard but is resampled by the VAD package.
-- The bundled `onnxruntime-web` only ships the threaded WASM build. Without
-  cross-origin isolation the browser falls back to a single thread, which is
-  fine for Silero VAD.
-- `MicVAD.destroy()` in `@ricky0123/vad-web` 0.0.31 throws unless `start()`
-  completed once, so disposing an engine that was initialized but never started
-  leaves the model session loaded until the page unloads.
-- Segment history is in memory only and is lost on reload.
+- Segment history is in memory only and bounded by **count** (`maxSegments`), not bytes; no persistence, download
+  or export.
+- Disposing an engine that was initialized but never started leaves the ONNX model session loaded until the page
+  unloads (`@ricky0123/vad-web` `destroy()` limitation); disposing after a successful start releases it.
+- ONNX Runtime runs its WASM backend single-threaded because cross-origin isolation headers are not configured.
+- `next/font/google` fetches Geist fonts at build time (self-hosted at runtime); `next dev` was observed not to
+  hydrate under headless CDP in a sandboxed environment (HMR WebSocket), so verification targets the production
+  build.
+- No backend, speech-to-text, cloud inference, analytics or audio upload exists or is planned in this milestone.
+- Unused `create-next-app` SVG files remain in `public/`, and a stale `package-lock.json` remains alongside
+  `pnpm-lock.yaml`.
+
+## Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — implemented system design, data flow, worker inference, errors, memory.
+- [DOMAIN.md](DOMAIN.md) — VAD and segment terminology, timing rules, error codes, scope.
+- [SKILLS.md](SKILLS.md) — engineering playbooks (VAD tuning, worker/patches, assets, debugging, verification).
+- [DEVELOPMENT.md](DEVELOPMENT.md) — local setup, workflows, troubleshooting.
+- [TESTING.md](TESTING.md) — check details, harness mechanics, gaps, manual checklist.
+- [DECISIONS.md](DECISIONS.md) and [docs/decisions/](docs/decisions/) — architectural decisions and ADRs.
+- [docs/api/speech-engine.md](docs/api/speech-engine.md), [docs/api/worker-protocol.md](docs/api/worker-protocol.md) — contracts.
+- [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [DEPLOYMENT.md](DEPLOYMENT.md), [CHANGELOG.md](CHANGELOG.md), [AGENTS.md](AGENTS.md).
