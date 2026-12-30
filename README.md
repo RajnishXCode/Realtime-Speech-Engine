@@ -198,4 +198,5 @@ deployment on a remote host, offline builds, and main-thread performance benchma
 - [TESTING.md](TESTING.md) — check details, harness mechanics, gaps, manual checklist.
 - [DECISIONS.md](DECISIONS.md) and [docs/decisions/](docs/decisions/) — architectural decisions and ADRs.
 - [docs/api/speech-engine.md](docs/api/speech-engine.md), [docs/api/worker-protocol.md](docs/api/worker-protocol.md) — contracts.
+- [docs/research/asr-model-research.md](docs/research/asr-model-research.md) — Milestone 2 ASR model research (proposed shortlist).
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [DEPLOYMENT.md](DEPLOYMENT.md), [CHANGELOG.md](CHANGELOG.md), [AGENTS.md](AGENTS.md).

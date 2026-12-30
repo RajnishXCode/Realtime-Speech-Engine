@@ -6,7 +6,11 @@ Git tags or published releases yet; entries are derived from Git history and rep
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- ASR model research report `docs/research/asr-model-research.md` (browser-compatible model sizes, licenses,
+  accuracy, ONNX Runtime Web compatibility, proposed shortlist) and proposed ADR 0007 for the speech-recognition
+  model shortlist.
 
 ## [0.1.0] - 2026-12-13
 
